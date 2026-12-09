@@ -1,0 +1,58 @@
+# Python cache
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+
+# Build artifacts
+build/
+dist/
+*.egg-info/
+*.o
+*.obj
+*.so
+*.pyd
+*.dll
+*.exe
+*.a
+*.lib
+*.ptx
+*.cubin
+*.fatbin
+
+# PyTorch extension cache
+torch_extensions/
+.cache/
+
+# Virtual environments
+.venv/
+venv/
+
+# Profiling raw files
+*.ncu-rep
+*.nsys-rep
+*.qdrep
+*.sqlite
+
+# Model weights
+*.safetensors
+*.pth
+*.pt
+
+# Archives
+*.zip
+*.tar
+*.tar.gz
+
+# IDE
+.vscode/
+.idea/
+
+# System files
+.DS_Store
+Thumbs.db
+
+# Credentials
+.env
+*.pem
+*.key
