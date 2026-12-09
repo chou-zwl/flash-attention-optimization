@@ -12,8 +12,9 @@
 
 标准 Attention 计算为：
 
-$$O=\operatorname{softmax}(QK^T/\sqrt{d})V.$$
-
+$$
+O=\mathrm{softmax}\left(\frac{QK^T}{\sqrt{d}}\right)V
+$$
 传统非融合实现通过两次 GEMM 和一次 Softmax 完成计算，需要物化大小为 $BHN M$ 的中间矩阵。FlashAttention 将 Q 和 KV 分块，CTA 负责一组 Query，遍历 KV Tile，在片上维护每行最大值 $m$、归一化因子 $l$ 和未归一化输出 $a$。
 
 对于当前 Score Tile $S_j$，更新规则为（逐行计算）：
