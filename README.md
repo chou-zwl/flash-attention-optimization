@@ -1,17 +1,17 @@
 ## 1. 项目概述
 
-本项目从CUDA C++实现FlashAttention前向算子出发，经过V1–V32的迭代优化，逐步完成PyTorch Extension封装、Transformer功能适配以及Qwen2.5-0.5B真实模型集成，形成从独立Kernel到模型推理的完整验证流程。
+本项目基于CUDA C++实现FlashAttention前向算子，分别完成Prefill V1–V32与Decode V1–V11的迭代优化，并通过PyTorch Extension封装、Transformer功能适配及Qwen2.5-0.5B真实模型集成，形成从独立Kernel到完整Prefill/Decode推理路径的验证流程。两条优化路线的版本编号相互独立。
 
 | 阶段 | 主要工作 | 主要结果 |
 |---|---|---|
 | 独立Kernel | CUDA Core → WMMA → PTX MMA，寄存器融合、异步搬运、Swizzle | 相对CUDA core的基线版本最高加速 29.38×，峰值38.15TFLOPS |
 | Level 1 | PyTorch Extension、FP16 输入输出 | 连续输入8/15组领先SDPA，峰值38.82TFLOPS |
 | Level 2 | 原生 GQA、Stride、Causal、尾块处理 | 连续输入18/26组领先，Causal长序列延迟降低约47% |
-| Level 3 | Qwen模型接入、Prefill加速与Decode回退 | 24 层Prefill均调用V32，TTFT与SDPA差异小于1% |
+| Level 3 | Qwen模型初步接入（仅Prefill V32） | 24层Prefill均调用V32，TTFT与SDPA基本持平 |
+| Decode | Split-KV、GQA Group KV复用、双Kernel归约及Extension接入 | RTX 5060 Ti上主Kernel实测DRAM带宽最高412.09 GB/s，约为理论峰值的92% |
+| 完整模型集成 | Prefill V32 + Decode V11，四种Backend模式对照 | RTX 5060 Ti上模型内Decode Attention核心计算加速1.34–2.76×，端到端性能与SDPA基本持平 |
 
-最终Benchmark均在RTX 5060上完成。早期Kernel NCU使用多种GPU，仅在同组实验内比较。下文加速比统一为基线延迟 / 自研延迟；TFLOPS为有效计算吞吐率，并非硬件计数器测量值。
-
-## 2. 独立CUDA Kernel优化与性能
+## 2. 独立Prefill CUDA Kernel优化与性能
 
 ### 2.1 优化路线
 
@@ -85,10 +85,10 @@ B=4，Hq=8，Hkv=2，N=4096，4 Warps，连续输入。
 |64|3.691110|1.945452|47.29%|
 |128|7.517209|3.938512|47.61%|
 
-此阶段V32 已具备Transformer Prefill所需的主要计算与布局能力，消除Level 1的输入转换短板。短序列具有明显算子级优势，长序列性能接近SDPA；不支持的显式Mask、非等长 Q/KV 及 Decode 仍需回退。
+此阶段V32 已具备Transformer Prefill所需的主要计算与布局能力，消除Level 1的输入转换短板。短序列具有明显算子级优势，长序列性能接近SDPA；在此阶段，不支持的显式Mask、非等长 Q/KV 及 Decode 仍需回退；后续由独立Decode V11覆盖符合条件的单Token Decode。
 具体分析见：[Level2 性能总结](./FlashAttention_transformer/Level2_Report/Level2_Summary.md)
 
-## 5. Level 3：Qwen2.5-0.5B真实模型集成
+## 5. Level 3：Qwen2.5-0.5B初步模型集成（Prefill Only）
 
 通过 Transformers AttentionInterface 注册自定义 Backend，不修改模型权重。B=1，24 层，Hq=14，Hkv=2，D=64，4W；符合条件的Causal Prefill使用 V32，Decode及不支持的输入回退 SDPA。
 
@@ -101,15 +101,53 @@ RTX 5060，生成32 Token，7种输入长度。TTFT包含Prefill 和首Token 选
 |2048|56.056|56.371|30.200|30.683|32.250 / 31.758|1057.838|
 |4096|121.007|122.062|30.237|30.561|30.233 / 29.923|1150.385|
 
-短序列表现为Host-bound，长序列表现为GPU-bound。本阶段完成真实模型接入、正确性及执行路径验证。V32的优化范围仅为Prefill 核心Attention，收益受其他模型模块和Decode阶段限制，因此没有表现出模型级的加速。
+短序列更易受到Host侧开销影响，长序列GPU计算负载更高。本阶段完成真实模型接入、正确性及执行路径验证。V32的优化范围仅为Prefill 核心Attention，收益受其他模型模块和Decode阶段限制，因此没有表现出模型级的加速。
 具体分析见：[Level3 性能总结](./FlashAttention_transformers_integration/Level3_Report/Level3_Summary.md)
 
-## 6. 结论
+## 6. Decode Attention：独立Kernel优化与Extension封装
 
-1. **Kernel 层：** 完成32个版本的迭代，最终自研版本达到与SDPA Flash基本持平的吞吐性能。
-2. **框架层：** 完成PyTorch Extension封装和FP16输出适配，连续输入峰值达到38.82 TFLOPS。
-3. **算子适配层：** 实现原生GQA、Stride、Causal和尾块支持，消除输入布局复制，长序列Causal Tile Skipping降低约47% 延迟。
-4. **模型层：** 成功接入Qwen2.5-0.5B，24 层Prefill均使用V32，TTFT与SDPA基本持平，但未实现端到端生成加速，因为Attention耗时占比有限，且优化范围仅限于prefill阶段，而decode阶段占据绝大部分推理时间，再加上自定义后端会引入额外的开销，可能抵消kernel带来的性能优势。
+完成Decode V1–V11迭代，采用Split-KV、GQA Group KV复用及Warp级并行，最终实现FP16 PyTorch Extension。RTX 5060 Ti NCU实测主Kernel带宽如下（理论峰值448 GB/s）。
 
-总结：项目完成了从CUDA Kernel优化、框架封装、Transformer适配到真实模型集成的完整流程，并通过Benchmark、NCU 和 NSYS验证各阶段成果。当前实现定位为特定约束下的FP16前向Prefill算子，而非通用Attention或完整推理引擎。
+| 配置 | Warps / Splits | 主Kernel延迟 (μs) | DRAM带宽 (GB/s) | 理论峰值比例 |
+|---|---|---:|---:|---:|
+| Qwen Long | 8 / 32 | 23.10 | 363.86 | 81.22% |
+| Batch32 | 4 / 1 | 167.23 | 412.09 | 91.98% |
+| Short D128 | 4 / 8 | 7.49 | 283.38 | 63.25% |
+| Max Speedup | 1 / 1 | 167.87 | 100.09 | 22.34% |
 
+Qwen长上下文及Batch32的主Kernel呈现明显Memory-bound特征，最高实测DRAM带宽达到理论峰值约92%。包含Combine的综合带宽比例分别为67.60%和90.48%（基于Kernel累计时间估算）。
+
+## 7. 完整模型集成：Prefill V32 + Decode V11
+
+RTX 5060 Ti，Qwen2.5-0.5B，FP16，B=1，24层，Dynamic Cache。对比baseline、prefill_only、decode_only及full_custom四种模式。生成32 Token时，完整自研路径均调用V32 24次、V11 744次，无SDPA回退；正确性检查27/30通过，其余3项为N=150的近并列Logits Top-1差异。
+
+### 模型Benchmark
+
+| N | SDPA TTFT (ms) | Full TTFT (ms) | SDPA TPOT (ms/token) | Full TPOT (ms/token) | SDPA / Full (tokens/s) | 峰值显存 (MiB) |
+|---:|---:|---:|---:|---:|---|---:|
+|37|20.193|20.108|18.600|18.753|53.620 / 53.209|961.032|
+|1024|24.676|24.695|18.940|18.772|52.305 / 52.750|1008.065|
+|2048|47.687|47.910|18.938|18.851|50.416 / 50.613|1057.838|
+|4096|103.627|104.392|18.934|18.907|46.338 / 46.343|1150.385|
+
+### 模型内Attention性能（NSYS）
+
+| N | SDPA Prefill (ms) | V32 Prefill (ms) | SDPA Decode (μs/token) | V11 Decode (μs/token) | Decode加速比 |
+|---:|---:|---:|---:|---:|---:|
+|150|0.276|0.175|211.40|76.52|2.76×|
+|1024|1.599|1.612|198.66|103.07|1.93×|
+|4096|17.322|18.349|239.46|178.06|1.34×|
+
+NSYS统计全部24层Attention Core的累计GPU Kernel时间。V11实现1.34–2.76×模型内算子加速，但端到端性能与SDPA基本持平。长序列Prefill的主要GPU计算负载为MLP；Decode的Attention仅占GPU Kernel累计时间约5%，且存在大量GPU执行间隙。
+
+具体分析见：[Decode与完整模型集成性能总结](./FlashAttention_full_integration/Decode_Full_Integration_Summary.md)
+
+## 8. 结论
+
+1. **Prefill Kernel层：** 完成V1–V32迭代优化，在RTX 5060上相对CUDA Core基线最高加速29.38×，独立Kernel峰值38.15 TFLOPS，最终版本与SDPA Flash具有竞争力。
+2. **框架与算子适配层：** 完成PyTorch Extension及FP16输出适配，连续输入峰值38.82 TFLOPS；原生GQA、Stride、Causal和尾块支持消除布局复制短板，Causal Tile Skipping降低长序列延迟约47%（RTX 5060）。
+3. **Decode Kernel层：** 完成V1–V11独立优化路线，结合Split-KV、GQA KV复用及Warp级并行，在RTX 5060 Ti上主Kernel实测DRAM带宽最高412.09 GB/s，达到理论峰值约92%，Qwen长上下文配置达到约81%。
+4. **模型层：** 在RTX 5060 Ti上完成Qwen2.5-0.5B全24层Prefill V32及Decode V11接入，测试路径无回退；模型内Decode Attention实现1.34–2.76×加速，但未观察到显著端到端收益。正确性检查27/30通过，其余3项为已定位的近并列Logits Top-1差异。
+5. **瓶颈分析：** 通过NCU验证Decode主Kernel的高DRAM带宽利用率，通过NSYS阶段级及模块级分析识别长序列Prefill的MLP计算负载、Decode的低Attention耗时占比和大量GPU执行间隙，为解释算子与模型性能差异提供实测依据。
+
+总结：项目完成从CUDA Kernel优化、框架封装、Transformer适配到真实模型Prefill/Decode双路径集成的完整流程，并通过Benchmark、NCU及NSYS验证各阶段成果。当前实现定位为特定输入与推理约束下的FP16前向Attention算子，而非通用Attention、训练算子或完整推理引擎；不支持的场景继续回退SDPA。
